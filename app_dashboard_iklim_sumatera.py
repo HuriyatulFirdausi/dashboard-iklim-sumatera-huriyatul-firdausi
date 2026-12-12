@@ -81,16 +81,15 @@ st.set_page_config(
 # TAMPILAN
 # =============================================================================
 
-CSS_STYLE = (
-    "<style>\n"
-    ".stApp { background: linear-gradient(180deg, #f7fbff 0%, #ffffff 52%, #f4f9ff 100%); }\n"
-    "h1, h2, h3 { color: #123b78; }\n"
-    "[data-testid='stSidebar'] { background: #eef5ff; }\n"
-    "[data-testid='stMetric'] { background: #f3f8ff; border: 1px solid #d7e7fb; "
-    "padding: 14px 16px; border-radius: 13px; }\n"
-    "div.stButton > button[kind='primary'] { background: linear-gradient(90deg, #1769d2, #2588ee); "
-    "border: 0; border-radius: 10px; font-weight: 700; }\n"
-    ".hero { background: linear-gradient(110deg, #eaf4ff, #ffffff); "
-    "border: 1px solid #d8e8fa; border-radius: 16px; padding: 20px 24px; margin-bottom: 16px; }\n"
-    ".small-note { color: #53657d; font-size: 0.92rem; }\n"
-    ".warning-note { background: #fff8e7; border-left: 5px solid #edae2f; "
+CSS_STYLE = "<style>.stApp{background:linear-gradient(180deg,#f7fbff 0%,#ffffff 52%,#f4f9ff 100%);}h1,h2,h3{color:#123b78;}[data-testid='stSidebar']{background:#eef5ff;}[data-testid='stMetric']{background:#f3f8ff;border:1px solid #d7e7fb;padding:14px 16px;border-radius:13px;}div.stButton>button[kind='primary']{background:linear-gradient(90deg,#1769d2,#2588ee);border:0;border-radius:10px;font-weight:700;}.hero{background:linear-gradient(110deg,#eaf4ff,#ffffff);border:1px solid #d8e8fa;border-radius:16px;padding:20px 24px;margin-bottom:16px;}.small-note{color:#53657d;font-size:.92rem;}.warning-note{background:#fff8e7;border-left:5px solid #edae2f;padding:12px 16px;border-radius:8px;color:#664b10;}</style>"
+st.markdown(CSS_STYLE, unsafe_allow_html=True)
+
+
+# =============================================================================
+# UTILITAS DATA DAN PEMODELAN — PORT DARI NOTEBOOK COLAB
+# =============================================================================
+
+def read_daily_excel(file_bytes: bytes, station_name: str) -> pd.DataFrame:
+    """Membaca Excel dengan mendeteksi baris header YEAR dan DOY secara otomatis."""
+    raw = pd.read_excel(io.BytesIO(file_bytes), header=None)
+    header_row = None
