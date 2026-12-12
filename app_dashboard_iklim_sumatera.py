@@ -1,93 +1,96 @@
-    section("📊 Validasi dan Evaluasi Model")
-    st.write(f"**Stasiun terpilih:** {station}")
+# ============================================================
+# DASHBOARD PREDIKSI CURAH HUJAN SUMATERA
+# Diselaraskan dengan Notebook Colab:
+# - Random Forest dua tahap
+# - 6 prediktor iklim (tanpa SS sebagai prediktor)
+# - 70:30 chronological split
+# - TimeSeriesSplit 5 fold
+# - Evaluasi rekursif dan forecast rekursif 2026-2055
+# ============================================================
 
-    if current_result is None:
-        st.info(
-            "Hasil untuk stasiun ini belum tersedia. Buka halaman Dashboard dan jalankan "
-            "analisis Random Forest terlebih dahulu."
-        )
-        if load_error:
-            st.caption(load_error)
-    else:
-        show_result_summary(current_result)
-        show_analysis_tables(current_result)
+from __future__ import annotations
 
-        section("🔮 Prakiraan Curah Hujan 2026–2055")
-        show_forecast(current_result, monthly_full)
+import base64
+import json
+from pathlib import Path
+from typing import Any
 
-        with st.expander("Lihat pengaturan dan periode evaluasi yang digunakan"):
-            st.json(current_result["settings"])
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import requests
+import streamlit as st
+
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import TimeSeriesSplit
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import MinMaxScaler
 
 
 # ============================================================
-# HALAMAN PROFIL PENELITI
+# KONFIGURASI HALAMAN DAN MODEL (SAMA DENGAN COLAB)
 # ============================================================
 
-else:
-    section("👤 Profil Peneliti & Akademik")
-    st.markdown(
-        """
-        <div class="profile-box">
-        <div class="profile-item"><b>Nama Peneliti:</b> Huriyatul Firdausi</div>
-        <div class="profile-item"><b>NIM:</b> 06111382328074</div>
-        <div class="profile-item"><b>Dosen Pembimbing:</b> Dr. Melly Ariska, S.Pd., M.Sc.</div>
-        <div class="profile-item"><b>Program Studi:</b> Pendidikan Fisika</div>
-        <div class="profile-item"><b>Fakultas:</b> Keguruan dan Ilmu Pendidikan</div>
-        <div class="profile-item"><b>Universitas:</b> Universitas Sriwijaya</div>
-        <div class="profile-item"><b>Tahun:</b> 2026</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+st.set_page_config(
+    page_title="Dashboard Prediksi Curah Hujan Sumatera",
+    page_icon="🌦️",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
-    section("📚 Judul Penelitian")
-    st.info("MACHINE LEARNING UNTUK MEMPREDIKSI PERUBAHAN IKLIM WILAYAH PESISIR PANTAI PULAU SUMATERA")
+if "results" not in st.session_state:
+    st.session_state["results"] = {}
 
-    section("🧪 Metodologi Penelitian")
-    methodology = pd.DataFrame(
-        {
-            "Komponen": [
-                "Data historis", "Periode historis", "Target", "Prediktor iklim",
-                "Arsitektur model", "Random Forest", "Scaling", "Pembagian data",
-                "Validasi", "Evaluasi", "Forecast",
-            ],
-            "Keterangan": [
-                "Data harian yang diagregasi menjadi data bulanan",
-                "Januari 1985–Desember 2025",
-                "Curah hujan bulanan (RR)",
-                "TN, TX, TAVG, RH_AVG, FF_X, FF_AVG",
-                "Model bantu prediktor iklim dan model utama curah hujan",
-                "200 estimator; min_samples_leaf=2; max_features=1.0; random_state=42",
-                "MinMaxScaler di dalam Pipeline",
-                "70% training : 30% testing secara kronologis",
-                "TimeSeriesSplit sebanyak 5 fold",
-                "RMSE, MAE, dan R²; prediksi testing dilakukan secara rekursif",
-                "Januari 2026–Desember 2055 (360 bulan)",
-            ],
-        }
-    )
-    st.dataframe(methodology, use_container_width=True, hide_index=True)
+DATASETS = {
+    "Stasiun Minangkabau": "minang kabau data FIX.xlsx",
+    "Stasiun Pesawaran": "pesawaran data FIX.xlsx",
+    "Stasiun Maritim Panjang": "Maritim panjang data FIX.xlsx",
+}
 
-    section("ℹ️ Catatan Metodologis")
-    st.warning(
-        "Prakiraan 2026–2055 merupakan proyeksi rekursif berdasarkan pola historis dan "
-        "hubungan prediktif yang dipelajari model. Hasil ini bukan proyeksi berbasis skenario "
-        "emisi/SSP atau keluaran model iklim global. Nilai feature importance tidak menunjukkan kausalitas."
-    )
+PREDICTORS = ["TN", "TX", "TAVG", "RH_AVG", "FF_X", "FF_AVG"]
+STATE_COLS = ["RR"] + PREDICTORS
+LAGS = (1, 2, 3)
+
+N_SPLITS = 5
+TRAIN_RATIO = 0.70
+FORECAST_START = "2026-01-01"
+FORECAST_END = "2055-12-01"
+FORECAST_MONTHS = 360
+N_ESTIMATORS = 200
+RANDOM_STATE = 42
+MIN_SAMPLES_LEAF = 2
+MAX_FEATURES = 1.0
+MODEL_VERSION = "COLAB_RF_2TAHAP_70_30_TSS5_200TREES_V1"
+
+PARAMETER_INFO = {
+    "TN": "Temperatur Minimum",
+    "TX": "Temperatur Maksimum",
+    "TAVG": "Temperatur Rata-rata",
+    "RH_AVG": "Kelembapan Relatif Rata-rata",
+    "FF_X": "Kecepatan Angin Maksimum Harian",
+    "FF_AVG": "Kecepatan Angin Rata-rata",
+}
 
 
 # ============================================================
-# FOOTER
+# CSS
 # ============================================================
 
 st.markdown(
     """
-    <div class="footer-box">
-    🌍 Wilayah Pesisir Pulau Sumatera &nbsp; | &nbsp;
-    📅 Data Historis 1985–2025 &nbsp; | &nbsp;
-    🤖 Random Forest Dua Tahap &nbsp; | &nbsp;
-    🔮 Prediksi 2026–2055
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
+<style>
+.stApp { background:#ffffff; }
+section[data-testid="stSidebar"] {
+    background:linear-gradient(180deg,#f4f8fc 0%,#edf4fa 100%);
+    border-right:1px solid #dce7f2;
+}
+.main-title {
+    text-align:center; color:#12467a; font-size:30px; font-weight:800;
+    line-height:1.25; margin-bottom:4px;
+}
+.subtitle {
+    text-align:center; color:#58718b; font-size:15px; margin-bottom:18px;
+}
+.blue-line { height:2px; background:#d5e7f8; margin:14px 0 22px; }
