@@ -81,16 +81,16 @@ st.set_page_config(
 # TAMPILAN
 # =============================================================================
 
-st.markdown(
-    """
-    <style>
-      .stApp { background: linear-gradient(180deg, #f7fbff 0%, #ffffff 52%, #f4f9ff 100%); }
-      h1, h2, h3 { color: #123b78; }
-      [data-testid="stSidebar"] { background: #eef5ff; }
-      [data-testid="stMetric"] {
-        background: #f3f8ff; border: 1px solid #d7e7fb;
-        padding: 14px 16px; border-radius: 13px;
-      }
-      div.stButton > button[kind="primary"] {
-        background: linear-gradient(90deg, #1769d2, #2588ee);
-        border: 0; border-radius: 10px; font-weight: 700;
+CSS_STYLE = (
+    "<style>"
+    ".stApp { background: linear-gradient(180deg, #f7fbff 0%, #ffffff 52%, #f4f9ff 100%); }"
+    "h1, h2, h3 { color: #123b78; }"
+    "[data-testid='stSidebar'] { background: #eef5ff; }"
+    "[data-testid='stMetric'] {"
+    "background: #f3f8ff; border: 1px solid #d7e7fb;"
+    "padding: 14px 16px; border-radius: 13px;"
+    "}"
+    "div.stButton > button[kind='primary'] {"
+    "background: linear-gradient(90deg, #1769d2, #2588ee);"
+    "border: 0; border-radius: 10px; font-weight: 700;"
+    "}"
