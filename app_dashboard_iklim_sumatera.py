@@ -206,9 +206,18 @@ DATASETS = {
     "Stasiun Maritim Panjang": "Maritim panjang data FIX.xlsx"
 }
 
-# Stasiun pesisir barat yang menghadap langsung perairan terbuka Samudra Hindia
+# Stasiun pesisir barat yang menghadap langsung Samudra Hindia (Wilayah Kerja Stamar Teluk Bayur)
 SAMUDRA_HINDIA_STATIONS = {
     "Stasiun Minangkabau"
+}
+
+# Klimatologi tinggi gelombang alun (Swell) dasar Samudra Hindia Barat Sumatera per bulan (meter)
+# Berdasarkan pola angin monsun (DJF = Monsun Barat, MAM = Peralihan I, JJA = Monsun Timur/Swell Selatan, SON = Peralihan II)
+SWELL_SAMUDRA_HINDIA_BULANAN = {
+    1: 1.25, 2: 1.15, 3: 0.90,
+    4: 0.85, 5: 1.05, 6: 1.25,
+    7: 1.40, 8: 1.35, 9: 1.15,
+    10: 1.05, 11: 1.15, 12: 1.25,
 }
 
 TARGET_VAR = "RR"
@@ -321,7 +330,8 @@ def evaluate_sea_wave_advisory(
     ff_gust_ms=None,
     rr_monthly=None,
     station_name="",
-    date_label=""
+    date_label="",
+    month_num=1
 ):
     ff_avg_knot = float(ff_avg_ms) * MS_TO_KNOT
     ff_x_knot = float(ff_x_ms) * MS_TO_KNOT
@@ -330,9 +340,10 @@ def evaluate_sea_wave_advisory(
     rr_m_val = float(rr_monthly) if rr_monthly is not None else float(rr_daily) * 30.0
     hadap_samudra = station_name in SAMUDRA_HINDIA_STATIONS
 
-    # 1. Koreksi empiris angin stasiun darat (10 m) ke permukaan laut (Hsu, 1981)
-    # Samudra Hindia terbuka (Minangkabau): 1.40 | Perairan semi-tertutup Teluk Lampung: 1.20
-    k_sea = 1.40 if hadap_samudra else 1.20
+    # 1. Koreksi kecepatan angin stasiun darat (bandara/pesisir) ke permukaan laut lepas (Hsu, 1981)
+    # Stasiun Minangkabau (bandara darat menghadap Samudra Hindia terbuka): faktor 1.65
+    # Stasiun Pesawaran & Maritim Panjang (perairan semi-tertutup Teluk Lampung): faktor 1.25
+    k_sea = 1.65 if hadap_samudra else 1.25
 
     u_avg_ms = float(ff_avg_ms) * k_sea
     u_max_ms = float(ff_x_ms) * k_sea
@@ -340,22 +351,27 @@ def evaluate_sea_wave_advisory(
     u_max_knot = u_max_ms * MS_TO_KNOT
     u_gust_knot = u_gust_ms * MS_TO_KNOT
 
-    # 2. Tinggi gelombang signifikan empiris WMO / Pierson-Moskowitz: Hs = 0.0246 * U^2
+    # 2. Gelombang bangkitan angin lokal (Wind Sea) berdasarkan WMO / Pierson-Moskowitz
     hs_wind_min = 0.0246 * (u_avg_ms ** 2)
     hs_wind_max = 0.0246 * (u_max_ms ** 2)
     hs_wind_p90 = 0.0246 * (u_gust_ms ** 2)
 
-    # 3. Koreksi konvektif curah hujan harian & karakteristik perairan terbuka
-    koreksi_hujan = 0.15 if rr_daily >= 50.0 else (0.08 if rr_daily >= 20.0 else (0.03 if rr_daily >= 5.0 else 0.0))
-
+    # 3. Superposisi dengan Gelombang Alun (Swell) Klimatologis Regional
+    # Di perairan barat Sumatera (Samudra Hindia), swell samudra mendominasi gelombang dasar (0.85 - 1.40 m)
+    # Di perairan Teluk Lampung (Pesawaran & Panjang), teluk terlindung dari swell samudra terbuka (~0.20 m)
     if hadap_samudra:
-        hs_min = math.sqrt(hs_wind_min ** 2 + 0.35 ** 2) + koreksi_hujan
-        hs_max = math.sqrt(hs_wind_max ** 2 + 0.55 ** 2) + koreksi_hujan
-        hs_peak_p90 = math.sqrt(hs_wind_p90 ** 2 + 0.65 ** 2) + koreksi_hujan
+        h_swell = SWELL_SAMUDRA_HINDIA_BULANAN.get(int(month_num), 1.15)
     else:
-        hs_min = hs_wind_min + koreksi_hujan
-        hs_max = hs_wind_max + koreksi_hujan
-        hs_peak_p90 = hs_wind_p90 + koreksi_hujan
+        h_swell = 0.20
+
+    # 4. Koreksi konvektif curah hujan harian & akumulasi bulanan
+    koreksi_hujan = 0.18 if rr_daily >= 50.0 else (0.10 if rr_daily >= 20.0 else (0.04 if rr_daily >= 3.0 else 0.0))
+    if rr_m_val >= 350.0:
+        koreksi_hujan += 0.05
+
+    hs_min = math.sqrt(hs_wind_min ** 2 + (0.95 * h_swell) ** 2) + koreksi_hujan
+    hs_max = math.sqrt(hs_wind_max ** 2 + (1.05 * h_swell) ** 2) + koreksi_hujan
+    hs_peak_p90 = math.sqrt(hs_wind_p90 ** 2 + (1.15 * h_swell) ** 2) + koreksi_hujan
 
     hs_min = round(max(0.10, hs_min), 2)
     hs_max = round(max(hs_min + 0.05, hs_max), 2)
@@ -364,7 +380,7 @@ def evaluate_sea_wave_advisory(
     hs_range_text = f"{hs_min:.2f} – {hs_max:.2f} m".replace(".", ",")
     hs_p90_text = f"{hs_peak_p90:.2f} m".replace(".", ",")
 
-    # 4. Klasifikasi kategori gelombang resmi maritim BMKG berdasarkan Hs_max
+    # 5. Klasifikasi kategori gelombang resmi maritim BMKG berdasarkan Hs_max
     if hs_max > 4.00 or u_max_knot >= 27.0:
         level = 4
     elif hs_max >= 2.50 or u_max_knot >= 21.0:
@@ -375,9 +391,12 @@ def evaluate_sea_wave_advisory(
         level = 1
 
     header_ctx = f"pada **{date_label}** " if date_label else ""
-    zona_ket = "pesisir barat Samudra Hindia" if hadap_samudra else "perairan Teluk Lampung"
+    zona_ket = "pesisir barat Samudra Hindia (Wilayah Kerja Stamar Teluk Bayur)" if hadap_samudra else "perairan Teluk Lampung"
     detail_empiris = (
-        f"Angin laut terkoreksi {u_max_knot:.1f} knot (potensi puncak P90 historis {u_gust_knot:.1f} knot "
+        f"Angin laut terkoreksi {u_max_knot:.1f} knot + Swell Samudra {h_swell:.2f} m "
+        f"(potensi puncak P90 hingga {hs_p90_text})"
+    ) if hadap_samudra else (
+        f"Angin laut terkoreksi {u_max_knot:.1f} knot (potensi puncak P90 {u_gust_knot:.1f} knot "
         f"dengan gelombang hingga {hs_p90_text})"
     )
 
@@ -1375,6 +1394,7 @@ if page == "🏠 Dashboard":
     selected_date_label = ""
     rr_monthly_ref = None
     ff_gust_input = None
+    active_month = 1
 
     if wave_mode == "🔮 Masukkan Tanggal Hasil Prediksi (2026–2055)":
         if saved is None or saved.get("forecast") is None or saved["forecast"].empty:
@@ -1395,6 +1415,7 @@ if page == "🏠 Dashboard":
                 )
 
             target_month_ts = pd.Timestamp(year=pred_date.year, month=pred_date.month, day=1)
+            active_month = pred_date.month
             fc_df = saved["forecast"].copy()
             fc_df["MONTH_TS"] = pd.to_datetime(fc_df["MONTH"]).dt.to_period("M").dt.to_timestamp()
             matched = fc_df[fc_df["MONTH_TS"] == target_month_ts]
@@ -1432,6 +1453,7 @@ if page == "🏠 Dashboard":
 
         target_ts = pd.Timestamp(hist_date)
         target_month_ts = pd.Timestamp(year=hist_date.year, month=hist_date.month, day=1)
+        active_month = hist_date.month
         matched_month = monthly_full[monthly_full["MONTH"] == target_month_ts]
         rr_monthly_ref = float(matched_month.iloc[0]["RR"]) if not matched_month.empty else 0.0
 
@@ -1456,13 +1478,15 @@ if page == "🏠 Dashboard":
             )
 
     else:
-        sim_c1, sim_c2, sim_c3 = st.columns(3)
+        sim_c1, sim_c2, sim_c3, sim_c4 = st.columns([1.2, 1.2, 1.2, 0.9])
         with sim_c1:
             rr_input = st.number_input("Curah Hujan Harian RR (mm/hari)", min_value=0.0, max_value=300.0, value=25.0, step=2.0, key=f"sim_rr_{station}")
         with sim_c2:
             ff_avg_input = st.number_input("Kecepatan Angin Rata-rata FF_AVG (m/s)", min_value=0.0, max_value=30.0, value=4.5, step=0.5, key=f"sim_ffavg_{station}")
         with sim_c3:
             ff_x_input = st.number_input("Kecepatan Angin Maksimum FF_X (m/s)", min_value=0.0, max_value=40.0, value=8.5, step=0.5, key=f"sim_ffx_{station}")
+        with sim_c4:
+            active_month = st.selectbox("Bulan (1–12)", list(range(1, 13)), index=11, key=f"sim_month_{station}")
         ff_gust_input = ff_x_input
         rr_monthly_ref = rr_input * 30.0
         selected_date_label = "Simulasi Manual"
@@ -1475,7 +1499,8 @@ if page == "🏠 Dashboard":
             ff_gust_ms=ff_gust_input,
             rr_monthly=rr_monthly_ref,
             station_name=station,
-            date_label=selected_date_label
+            date_label=selected_date_label,
+            month_num=active_month
         )
 
         w1, w2, w3, w4 = st.columns(4)
@@ -1518,7 +1543,8 @@ if page == "🏠 Dashboard":
                         ff_x_ms=ffx_d,
                         ff_gust_ms=ffg_d,
                         rr_monthly=float(r_m[TARGET_VAR]),
-                        station_name=station
+                        station_name=station,
+                        month_num=m_dt.month
                     )
                     year_wave_rows.append({
                         "Bulan Prediksi": m_dt.strftime("%Y-%m"),
