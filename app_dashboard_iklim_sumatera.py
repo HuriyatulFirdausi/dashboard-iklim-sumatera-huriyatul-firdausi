@@ -272,6 +272,14 @@ def github_get_result(station):
         decoded = base64.b64decode(content).decode("utf-8")
         saved = json.loads(decoded)
 
+        evaluation_df = _records_to_df(saved["evaluation"], date_cols=("MONTH",))
+        saved_metrics = saved["test_metrics"]
+
+        if "MBE" in saved_metrics and saved_metrics["MBE"] is not None:
+            mbe_value = float(saved_metrics["MBE"])
+        else:
+            mbe_value = float(np.mean(evaluation_df["Prediksi"] - evaluation_df["Aktual"]))
+
         result = {
             "station": saved["station"],
             "target": saved.get("target", TARGET_VAR),
@@ -279,11 +287,12 @@ def github_get_result(station):
             "tss_folds": _records_to_df(saved["tss_folds"], date_cols=()),
             "tss_summary": _records_to_df(saved["tss_summary"], date_cols=()),
             "test_metrics": {
-                "RMSE": float(saved["test_metrics"]["RMSE"]),
-                "MAE": float(saved["test_metrics"]["MAE"]),
-                "R2": float(saved["test_metrics"]["R2"])
+                "RMSE": float(saved_metrics["RMSE"]),
+                "MAE": float(saved_metrics["MAE"]),
+                "MBE": mbe_value,
+                "R2": float(saved_metrics["R2"])
             },
-            "evaluation": _records_to_df(saved["evaluation"], date_cols=("MONTH",)),
+            "evaluation": evaluation_df,
             "feature_importance": _records_to_df(saved["feature_importance"], date_cols=()),
             "forecast": _records_to_df(saved["forecast"], date_cols=("MONTH",)),
             "annual": _records_to_df(saved["annual"], date_cols=()),
@@ -315,6 +324,7 @@ def github_save_result(result):
         "test_metrics": {
             "RMSE": float(result["test_metrics"]["RMSE"]),
             "MAE": float(result["test_metrics"]["MAE"]),
+            "MBE": float(result["test_metrics"]["MBE"]),
             "R2": float(result["test_metrics"]["R2"])
         },
         "evaluation": _df_to_records(result["evaluation"]),
@@ -620,9 +630,12 @@ def recursive_predict(history_df, future_dates, model_aux, model_main):
 
 
 def compute_metrics(actual, pred):
+    actual = np.asarray(actual, dtype=float)
+    pred = np.asarray(pred, dtype=float)
     return {
         "RMSE": float(np.sqrt(mean_squared_error(actual, pred))),
         "MAE": float(mean_absolute_error(actual, pred)),
+        "MBE": float(np.mean(pred - actual)),
         "R2": float(r2_score(actual, pred))
     }
 
@@ -661,6 +674,7 @@ def run_full_research_pipeline(station, raw_df, daily_full, monthly_full):
             "Periode Validasi": f"{val_fold['MONTH'].min().strftime('%Y-%m')} s.d. {val_fold['MONTH'].max().strftime('%Y-%m')}",
             "RMSE": m_fold["RMSE"],
             "MAE": m_fold["MAE"],
+            "MBE": m_fold["MBE"],
             "R2": m_fold["R2"]
         })
 
@@ -672,7 +686,7 @@ def run_full_research_pipeline(station, raw_df, daily_full, monthly_full):
             "Rata-rata (Mean)": float(tss_folds[metric].mean()),
             "Simpangan Baku (Std)": float(tss_folds[metric].std(ddof=1))
         }
-        for metric in ["RMSE", "MAE", "R2"]
+        for metric in ["RMSE", "MAE", "MBE", "R2"]
     ])
 
     m_aux_tr, m_main_tr = fit_two_stage_models(train_df, features_aux, features_main)
@@ -1061,12 +1075,14 @@ if page == "🏠 Dashboard":
 
     if saved is not None:
         st.success(f"Hasil analisis **{station} (Target: RR)** sudah tersimpan di GitHub dan tetap tersedia setelah refresh.")
-        m1, m2, m3 = st.columns(3)
+        m1, m2, m3, m4 = st.columns(4)
         with m1:
             st.metric("RMSE (Testing 30%)", f"{saved['test_metrics']['RMSE']:.4f}")
         with m2:
             st.metric("MAE (Testing 30%)", f"{saved['test_metrics']['MAE']:.4f}")
         with m3:
+            st.metric("MBE (Testing 30%)", f"{saved['test_metrics']['MBE']:.4f}")
+        with m4:
             st.metric("R² (Testing 30%)", f"{saved['test_metrics']['R2']:.4f}")
 
     if st.button("▶ Jalankan / Perbarui Analisis Random Forest (RR)", type="primary"):
@@ -1115,8 +1131,13 @@ elif page == "📊 Validasi & Evaluasi":
         st.success(f"Hasil tersimpan dimuat: **{station} — RR (Curah Hujan Bulanan)**")
 
         st.markdown('<div class="section-title">🔁 Hasil Validasi TimeSeriesSplit (5-Fold)</div>', unsafe_allow_html=True)
+        fold_formats = {
+            col: "{:.4f}"
+            for col in ["RMSE", "MAE", "MBE", "R2"]
+            if col in result["tss_folds"].columns
+        }
         st.dataframe(
-            result["tss_folds"].style.format({"RMSE": "{:.4f}", "MAE": "{:.4f}", "R2": "{:.4f}"}),
+            result["tss_folds"].style.format(fold_formats),
             use_container_width=True,
             hide_index=True
         )
@@ -1132,13 +1153,16 @@ elif page == "📊 Validasi & Evaluasi":
         )
 
         st.markdown('<div class="section-title">🧪 Metrik Data Testing (30% Terakhir — 147 Bulan)</div>', unsafe_allow_html=True)
-        m1, m2, m3 = st.columns(3)
+        m1, m2, m3, m4 = st.columns(4)
         with m1:
             st.metric("RMSE Testing", f"{result['test_metrics']['RMSE']:.4f}")
         with m2:
             st.metric("MAE Testing", f"{result['test_metrics']['MAE']:.4f}")
         with m3:
+            st.metric("MBE Testing", f"{result['test_metrics']['MBE']:.4f}")
+        with m4:
             st.metric("R² Testing", f"{result['test_metrics']['R2']:.4f}")
+        st.caption("Keterangan MBE: nilai negatif menunjukkan kecenderungan underestimation (prediksi lebih rendah dari aktual), sedangkan nilai positif menunjukkan overestimation.")
 
         st.markdown('<div class="section-title">📈 Perbandingan Nilai Aktual dan Prediksi (Testing)</div>', unsafe_allow_html=True)
         evaluation = result["evaluation"]
@@ -1324,7 +1348,7 @@ else:
             "Pipeline(MinMaxScaler + RandomForestRegressor)",
             "70% Training (342) : 30% Testing (147) secara kronologis",
             "TimeSeriesSplit (5 fold, 57 bulan/fold) dengan prediksi rekursif",
-            "RMSE, MAE, R² & Feature Importance",
+            "RMSE, MAE, MBE, R² & Feature Importance",
             "Recursive forecasting Januari 2026–Desember 2055 (360 bulan)"
         ]
     })
