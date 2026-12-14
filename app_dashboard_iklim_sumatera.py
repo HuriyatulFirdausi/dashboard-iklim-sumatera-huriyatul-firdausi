@@ -1,3 +1,4 @@
+import datetime
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -239,7 +240,6 @@ def evaluate_sea_wave_advisory(rr_monthly, ff_avg_ms, ff_x_ms, station_name=""):
     effective_wind_knot = max(ff_x_knot, ff_avg_knot)
     rain_status = classify_rainfall_intensity(rr_monthly)
 
-    # Penentuan level risiko gelombang kombinasi angin & curah hujan
     if effective_wind_knot >= 27.0:
         level = 4
     elif effective_wind_knot >= 21.0 or (effective_wind_knot >= 16.0 and rr_monthly > 400.0):
@@ -408,6 +408,41 @@ def _records_to_df(records, date_cols=("MONTH",)):
     return df
 
 
+def normalize_result_dict(res, monthly_ref=None):
+    """
+    Memastikan hasil evaluasi dari session_state atau GitHub lama selalu memiliki
+    kunci 'MBE' dan kolom angin pada dataframe forecast agar tidak terjadi KeyError.
+    """
+    if res is None:
+        return None
+
+    tm = res.setdefault("test_metrics", {})
+    if "MBE" not in tm or tm["MBE"] is None:
+        ev = res.get("evaluation")
+        if ev is not None and "Prediksi" in ev.columns and "Aktual" in ev.columns:
+            tm["MBE"] = float(np.mean(ev["Prediksi"] - ev["Aktual"]))
+        else:
+            tm["MBE"] = 0.0
+
+    fc = res.get("forecast")
+    if fc is not None and not fc.empty and monthly_ref is not None:
+        if "FF_AVG" not in fc.columns or "FF_X" not in fc.columns:
+            clim_month = (
+                monthly_ref.assign(_m=monthly_ref["MONTH"].dt.month)
+                .groupby("_m")[["FF_AVG", "FF_X"]]
+                .mean()
+            )
+            fc = fc.copy()
+            m_series = pd.to_datetime(fc["MONTH"]).dt.month
+            if "FF_AVG" not in fc.columns:
+                fc["FF_AVG"] = m_series.map(clim_month["FF_AVG"]).values
+            if "FF_X" not in fc.columns:
+                fc["FF_X"] = m_series.map(clim_month["FF_X"]).values
+            res["forecast"] = fc
+
+    return res
+
+
 def github_get_result(station):
     cfg = github_config()
     if cfg is None:
@@ -468,7 +503,7 @@ def github_get_result(station):
             "features_aux": saved.get("features_aux", []),
             "features_main": saved.get("features_main", [])
         }
-        return result, None
+        return normalize_result_dict(result), None
     except Exception as e:
         return None, f"Gagal membaca hasil dari GitHub: {e}"
 
@@ -481,6 +516,7 @@ def github_save_result(result):
             "Pastikan GITHUB_TOKEN, GITHUB_OWNER, GITHUB_REPO, dan GITHUB_BRANCH sudah diisi."
         )
 
+    result = normalize_result_dict(result)
     saved = {
         "station": result["station"],
         "target": result["target"],
@@ -490,7 +526,7 @@ def github_save_result(result):
         "test_metrics": {
             "RMSE": float(result["test_metrics"]["RMSE"]),
             "MAE": float(result["test_metrics"]["MAE"]),
-            "MBE": float(result["test_metrics"]["MBE"]),
+            "MBE": float(result["test_metrics"].get("MBE", 0.0)),
             "R2": float(result["test_metrics"]["R2"])
         },
         "evaluation": _df_to_records(result["evaluation"]),
@@ -750,7 +786,7 @@ def fit_two_stage_models(train_df, features_aux, features_main):
     return model_aux, model_main
 
 
-def recursive_predict(history_df, future_dates, model_aux, model_main):
+def recursive_predict(history_df, future_dates, model_aux, model_main, return_climate=False):
     """
     Prediksi rekursif dua tahap:
     1) Model bantu memprediksi 6 parameter iklim pada bulan t dari lag 1..3 + month_sin/cos.
@@ -762,6 +798,7 @@ def recursive_predict(history_df, future_dates, model_aux, model_main):
     rr_hist = buf[TARGET_VAR].astype(float).tolist()
 
     preds_rr = []
+    preds_climate = []
 
     for date in pd.to_datetime(future_dates):
         month_num = date.month
@@ -777,6 +814,7 @@ def recursive_predict(history_df, future_dates, model_aux, model_main):
         x_aux_row.extend([m_sin, m_cos])
 
         pred_climate = model_aux.predict(np.array([x_aux_row]))[0]
+        preds_climate.append([float(v) for v in pred_climate])
 
         x_main_row = list(pred_climate)
         for col in CLIMATE_PREDICTORS:
@@ -792,7 +830,11 @@ def recursive_predict(history_df, future_dates, model_aux, model_main):
             climate_hist[col].append(float(pred_climate[idx]))
         rr_hist.append(pred_rr)
 
-    return np.array(preds_rr, dtype=float)
+    rr_arr = np.array(preds_rr, dtype=float)
+    if return_climate:
+        climate_df = pd.DataFrame(preds_climate, columns=CLIMATE_PREDICTORS)
+        return rr_arr, climate_df
+    return rr_arr
 
 
 def compute_metrics(actual, pred):
@@ -811,7 +853,7 @@ def compute_metrics(actual, pred):
 # ============================================================
 
 @st.cache_data(show_spinner=False)
-def run_full_research_pipeline(station, raw_df, daily_full, monthly_full):
+def run_full_research_pipeline(station, raw_df, daily_full, monthly_full, pipeline_version="v2_mbe_wave"):
     lagged_df, features_aux, features_main = create_two_stage_features(monthly_full)
 
     split_idx = int(len(lagged_df) * TRAIN_RATIO)
@@ -882,11 +924,15 @@ def run_full_research_pipeline(station, raw_df, daily_full, monthly_full):
         periods=FORECAST_MONTHS,
         freq="MS"
     )
-    future_pred = recursive_predict(monthly_full, future_dates, m_aux_final, m_main_final)
+    future_pred, future_climate = recursive_predict(
+        monthly_full, future_dates, m_aux_final, m_main_final, return_climate=True
+    )
 
     forecast = pd.DataFrame({
         "MONTH": future_dates,
-        TARGET_VAR: future_pred
+        TARGET_VAR: future_pred,
+        "FF_AVG": future_climate["FF_AVG"].values,
+        "FF_X": future_climate["FF_X"].values
     })
 
     annual, five_year, ten_year, horizon_summary = summarize_forecasts(forecast)
@@ -989,17 +1035,20 @@ def result_key(station):
     return f"{station}__RR"
 
 
-def get_station_result_cached(station_name):
+def get_station_result_cached(station_name, monthly_ref=None):
     k = result_key(station_name)
     res = st.session_state.get("results", {}).get(k)
-    if res is not None:
-        return res
-    if k not in st.session_state["github_checked"]:
+    if res is None and k not in st.session_state["github_checked"]:
         st.session_state["github_checked"].add(k)
         res, _ = github_get_result(station_name)
         if res is not None:
             st.session_state.setdefault("results", {})[k] = res
-    return st.session_state.get("results", {}).get(k)
+
+    res = st.session_state.get("results", {}).get(k)
+    if res is not None:
+        res = normalize_result_dict(res, monthly_ref=monthly_ref)
+        st.session_state["results"][k] = res
+    return res
 
 
 # ============================================================
@@ -1230,34 +1279,87 @@ if page == "🏠 Dashboard":
         })
         st.dataframe(stats, use_container_width=True, hide_index=True)
 
+    # Muat hasil stasiun aktif (dengan normalisasi MBE & kolom angin forecast)
+    saved = get_station_result_cached(station, monthly_ref=monthly_full)
+
     # --------------------------------------------------------
-    # ANALISIS & SARAN GELOMBANG AIR LAUT (CURAH HUJAN & ANGIN)
+    # ANALISIS & SARAN GELOMBANG AIR LAUT BERDASARKAN TANGGAL PREDIKSI
     # --------------------------------------------------------
-    st.markdown('<div class="section-title">🌊 Analisis & Saran Gelombang Air Laut (Berbasis Curah Hujan & Angin)</div>', unsafe_allow_html=True)
+    st.markdown('<div class="section-title">🌊 Hasil Gelombang Air Laut & Saran Pelayaran (Berdasarkan Tanggal Prediksi)</div>', unsafe_allow_html=True)
 
     wave_mode = st.radio(
-        "Sumber Parameter Gelombang:",
+        "Pilih Sumber Data Gelombang:",
         [
-            "📊 Data Stasiun Terpilih (Bulan Terakhir Rentang)",
-            "📈 Data Stasiun Terpilih (Rata-rata Rentang Terpilih)",
+            "🔮 Masukkan Tanggal Hasil Prediksi (2026–2055)",
+            "📅 Masukkan Tanggal Data Historis (1985–2025)",
             "🎛️ Simulasi Manual Curah Hujan & Kecepatan Angin"
         ],
         horizontal=True
     )
 
-    if wave_mode == "📊 Data Stasiun Terpilih (Bulan Terakhir Rentang)":
-        latest_row = monthly.dropna(subset=["RR", "FF_AVG", "FF_X"]).iloc[-1]
-        latest_month_str = latest_row["MONTH"].strftime("%Y-%m")
-        rr_input = float(latest_row["RR"])
-        ff_avg_input = float(latest_row["FF_AVG"])
-        ff_x_input = float(latest_row["FF_X"])
-        st.caption(f"Menampilkan analisis gelombang berdasarkan observasi bulan terakhir pada rentang terpilih (**{latest_month_str}**) di **{station}**.")
+    wave_ready = True
+    wave_context_label = ""
 
-    elif wave_mode == "📈 Data Stasiun Terpilih (Rata-rata Rentang Terpilih)":
-        rr_input = float(monthly["RR"].dropna().mean())
-        ff_avg_input = float(monthly["FF_AVG"].dropna().mean())
-        ff_x_input = float(monthly["FF_X"].dropna().mean())
-        st.caption(f"Menampilkan analisis gelombang berdasarkan rata-rata periode **{start_year}–{end_year}** di **{station}**.")
+    if wave_mode == "🔮 Masukkan Tanggal Hasil Prediksi (2026–2055)":
+        if saved is None or saved.get("forecast") is None or saved["forecast"].empty:
+            wave_ready = False
+            st.warning(
+                f"Data hasil prediksi untuk **{station}** belum tersedia. "
+                "Silakan klik tombol **▶ Jalankan / Perbarui Analisis Random Forest (RR)** di bagian bawah Dashboard terlebih dahulu."
+            )
+        else:
+            col_date, col_info = st.columns([1.2, 2.8])
+            with col_date:
+                pred_date = st.date_input(
+                    "Masukkan Tanggal Prediksi:",
+                    value=datetime.date(2026, 1, 1),
+                    min_value=datetime.date(2026, 1, 1),
+                    max_value=datetime.date(2055, 12, 31)
+                )
+
+            target_month_ts = pd.Timestamp(year=pred_date.year, month=pred_date.month, day=1)
+            fc_df = saved["forecast"].copy()
+            fc_df["MONTH_TS"] = pd.to_datetime(fc_df["MONTH"]).dt.to_period("M").dt.to_timestamp()
+            matched = fc_df[fc_df["MONTH_TS"] == target_month_ts]
+
+            if matched.empty:
+                matched = fc_df.iloc[[0]]
+
+            row_fc = matched.iloc[0]
+            rr_input = float(row_fc[TARGET_VAR])
+            ff_avg_input = float(row_fc["FF_AVG"])
+            ff_x_input = float(row_fc["FF_X"])
+            wave_context_label = f"Tanggal Prediksi **{pred_date.strftime('%d-%m-%Y')}** (Periode Bulanan Model: **{target_month_ts.strftime('%Y-%m')}**)"
+
+            with col_info:
+                st.info(
+                    f"Menampilkan prakiraan gelombang air laut untuk **{wave_context_label}** di **{station}** "
+                    "dari hasil prediksi dua tahap Random Forest (curah hujan `RR` + kecepatan angin `FF_AVG` & `FF_X`)."
+                )
+
+    elif wave_mode == "📅 Masukkan Tanggal Data Historis (1985–2025)":
+        col_date, col_info = st.columns([1.2, 2.8])
+        with col_date:
+            hist_date = st.date_input(
+                "Masukkan Tanggal Historis:",
+                value=datetime.date(2025, 12, 1),
+                min_value=datetime.date(1985, 1, 1),
+                max_value=datetime.date(2025, 12, 31)
+            )
+
+        target_month_ts = pd.Timestamp(year=hist_date.year, month=hist_date.month, day=1)
+        matched_hist = monthly_full[monthly_full["MONTH"] == target_month_ts]
+        if matched_hist.empty:
+            matched_hist = monthly_full.iloc[[-1]]
+
+        row_h = matched_hist.iloc[0]
+        rr_input = float(row_h["RR"])
+        ff_avg_input = float(row_h["FF_AVG"])
+        ff_x_input = float(row_h["FF_X"])
+        wave_context_label = f"Tanggal Historis **{hist_date.strftime('%d-%m-%Y')}** (Bulan Observasi: **{target_month_ts.strftime('%Y-%m')}**)"
+
+        with col_info:
+            st.info(f"Menampilkan analisis gelombang berdasarkan observasi historis **{wave_context_label}** di **{station}**.")
 
     else:
         sim_c1, sim_c2, sim_c3 = st.columns(3)
@@ -1267,32 +1369,57 @@ if page == "🏠 Dashboard":
             ff_avg_input = st.number_input("Kecepatan Angin Rata-rata FF_AVG (m/s)", min_value=0.0, max_value=30.0, value=3.5, step=0.5)
         with sim_c3:
             ff_x_input = st.number_input("Kecepatan Angin Maksimum FF_X (m/s)", min_value=0.0, max_value=40.0, value=8.0, step=0.5)
+        wave_context_label = "Simulasi Manual"
 
-    advisory = evaluate_sea_wave_advisory(rr_input, ff_avg_input, ff_x_input, station_name=station)
+    if wave_ready:
+        advisory = evaluate_sea_wave_advisory(rr_input, ff_avg_input, ff_x_input, station_name=station)
 
-    w1, w2, w3, w4 = st.columns(4)
-    with w1:
-        st.metric("Curah Hujan (RR)", f"{rr_input:.1f} mm/bln", advisory["status_hujan"].split("(")[0].strip())
-    with w2:
-        st.metric("Angin Rata-rata (FF_AVG)", f"{ff_avg_input:.2f} m/s", f"{advisory['ff_avg_knot']:.1f} knot")
-    with w3:
-        st.metric("Angin Maksimum (FF_X)", f"{ff_x_input:.2f} m/s", f"{advisory['ff_x_knot']:.1f} knot")
-    with w4:
-        st.metric("Prakiraan Tinggi Gelombang", advisory["tinggi_gelombang"], advisory["kategori"].split("(")[0].strip())
+        w1, w2, w3, w4 = st.columns(4)
+        with w1:
+            st.metric("Curah Hujan (RR)", f"{rr_input:.1f} mm/bln", advisory["status_hujan"].split("(")[0].strip())
+        with w2:
+            st.metric("Angin Rata-rata (FF_AVG)", f"{ff_avg_input:.2f} m/s", f"{advisory['ff_avg_knot']:.1f} knot")
+        with w3:
+            st.metric("Angin Maksimum (FF_X)", f"{ff_x_input:.2f} m/s", f"{advisory['ff_x_knot']:.1f} knot")
+        with w4:
+            st.metric("Prakiraan Tinggi Gelombang", advisory["tinggi_gelombang"], advisory["kategori"].split("(")[0].strip())
 
-    saran_items_html = "".join([f"<li>{item}</li>" for item in advisory["saran_list"]])
-    st.markdown(
-        f"""
-        <div class="wave-card" style="background:{advisory['bg_color']}; border:1.5px solid {advisory['border_color']}; color:{advisory['text_color']};">
-            <div class="wave-title">{advisory['icon']} {advisory['kategori']}</div>
-            <div class="wave-subtitle">{advisory['ringkasan']}</div>
-            <ul class="wave-list">
-                {saran_items_html}
-            </ul>
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
+        saran_items_html = "".join([f"<li>{item}</li>" for item in advisory["saran_list"]])
+        st.markdown(
+            f"""
+            <div class="wave-card" style="background:{advisory['bg_color']}; border:1.5px solid {advisory['border_color']}; color:{advisory['text_color']};">
+                <div class="wave-title">{advisory['icon']} {advisory['kategori']}</div>
+                <div class="wave-subtitle">{advisory['ringkasan']}</div>
+                <ul class="wave-list">
+                    {saran_items_html}
+                </ul>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+
+        # Jika dalam mode prediksi, tampilkan tabel ringkasan gelombang 12 bulan di tahun terpilih
+        if wave_mode == "🔮 Masukkan Tanggal Hasil Prediksi (2026–2055)" and saved is not None:
+            fc_year = fc_df[fc_df["MONTH_TS"].dt.year == pred_date.year].copy()
+            if not fc_year.empty:
+                year_wave_rows = []
+                for _, r_m in fc_year.iterrows():
+                    adv_m = evaluate_sea_wave_advisory(
+                        float(r_m[TARGET_VAR]),
+                        float(r_m["FF_AVG"]),
+                        float(r_m["FF_X"]),
+                        station_name=station
+                    )
+                    year_wave_rows.append({
+                        "Bulan Prediksi": r_m["MONTH_TS"].strftime("%Y-%m"),
+                        "Prediksi RR (mm/bln)": round(float(r_m[TARGET_VAR]), 2),
+                        "Angin Rata-rata (m/s)": round(float(r_m["FF_AVG"]), 2),
+                        "Angin Maksimum (knot)": round(adv_m["ff_x_knot"], 1),
+                        "Prakiraan Tinggi Gelombang": adv_m["tinggi_gelombang"],
+                        "Status Gelombang": adv_m["kategori"].split("(")[0].strip()
+                    })
+                with st.expander(f"📋 Lihat Prakiraan Gelombang 12 Bulan pada Tahun Prediksi {pred_date.year}", expanded=False):
+                    st.dataframe(pd.DataFrame(year_wave_rows), use_container_width=True, hide_index=True)
 
     # --------------------------------------------------------
     # AUDIT DATA & HASIL EVALUASI MODEL (TERMASUK MBE) DI DASHBOARD
@@ -1312,23 +1439,22 @@ if page == "🏠 Dashboard":
         """
     )
 
-    # Muat hasil semua stasiun dari session/GitHub agar perbandingan MBE tampil di Dashboard
     all_station_metrics_rows = []
     for st_name in DATASETS.keys():
-        res_st = get_station_result_cached(st_name)
+        res_st = get_station_result_cached(st_name, monthly_ref=monthly_full)
         if res_st is not None:
-            tm = res_st["test_metrics"]
-            mbe_val = tm["MBE"]
+            tm = res_st.get("test_metrics", {})
+            mbe_val = float(tm.get("MBE", 0.0))
             bias_label = (
                 "Underestimation (Prediksi < Aktual)" if mbe_val < -0.01
                 else ("Overestimation (Prediksi > Aktual)" if mbe_val > 0.01 else "Tidak Bias")
             )
             all_station_metrics_rows.append({
                 "Stasiun": st_name,
-                "RMSE (mm/bln)": round(tm["RMSE"], 4),
-                "MAE (mm/bln)": round(tm["MAE"], 4),
+                "RMSE (mm/bln)": round(float(tm.get("RMSE", 0.0)), 4),
+                "MAE (mm/bln)": round(float(tm.get("MAE", 0.0)), 4),
                 "MBE (mm/bln)": round(mbe_val, 4),
-                "R²": round(tm["R2"], 4),
+                "R²": round(float(tm.get("R2", 0.0)), 4),
                 "Interpretasi Arah Bias (MBE)": bias_label
             })
         else:
@@ -1341,21 +1467,20 @@ if page == "🏠 Dashboard":
                 "Interpretasi Arah Bias (MBE)": "Belum dijalankan"
             })
 
-    saved = get_station_result_cached(station)
-
     if saved is not None:
+        tm_curr = saved.get("test_metrics", {})
+        mbe_curr = float(tm_curr.get("MBE", 0.0))
         st.success(f"Hasil evaluasi **{station} (Target: RR)** pada fase Testing 30% (147 bulan):")
         m1, m2, m3, m4 = st.columns(4)
         with m1:
-            st.metric("RMSE (Testing 30%)", f"{saved['test_metrics']['RMSE']:.4f} mm/bln")
+            st.metric("RMSE (Testing 30%)", f"{float(tm_curr.get('RMSE', 0.0)):.4f} mm/bln")
         with m2:
-            st.metric("MAE (Testing 30%)", f"{saved['test_metrics']['MAE']:.4f} mm/bln")
+            st.metric("MAE (Testing 30%)", f"{float(tm_curr.get('MAE', 0.0)):.4f} mm/bln")
         with m3:
-            mbe_curr = saved["test_metrics"]["MBE"]
             mbe_dir = "Underestimation" if mbe_curr < 0 else "Overestimation"
             st.metric("MBE (Mean Bias Error)", f"{mbe_curr:.4f} mm/bln", mbe_dir)
         with m4:
-            st.metric("R² (Testing 30%)", f"{saved['test_metrics']['R2']:.4f}")
+            st.metric("R² (Testing 30%)", f"{float(tm_curr.get('R2', 0.0)):.4f}")
 
     st.markdown("**📊 Tabel Ringkasan Metrik Evaluasi & Mean Bias Error (MBE) Tiga Stasiun (Testing 30%):**")
     st.dataframe(
@@ -1390,12 +1515,13 @@ elif page == "📊 Validasi & Evaluasi":
     st.markdown('<div class="section-title">📊 Validasi & Evaluasi Model (Target: RR)</div>', unsafe_allow_html=True)
 
     key = result_key(station)
-    result = get_station_result_cached(station)
+    result = get_station_result_cached(station, monthly_ref=monthly_full)
     load_error = None
 
     if result is None:
         result, load_error = github_get_result(station)
         if result is not None:
+            result = normalize_result_dict(result, monthly_ref=monthly_full)
             st.session_state.setdefault("results", {})[key] = result
 
     if result is None:
@@ -1432,15 +1558,16 @@ elif page == "📊 Validasi & Evaluasi":
         )
 
         st.markdown('<div class="section-title">🧪 Metrik Data Testing (30% Terakhir — 147 Bulan)</div>', unsafe_allow_html=True)
+        tm_eval = result.get("test_metrics", {})
         m1, m2, m3, m4 = st.columns(4)
         with m1:
-            st.metric("RMSE Testing", f"{result['test_metrics']['RMSE']:.4f}")
+            st.metric("RMSE Testing", f"{float(tm_eval.get('RMSE', 0.0)):.4f}")
         with m2:
-            st.metric("MAE Testing", f"{result['test_metrics']['MAE']:.4f}")
+            st.metric("MAE Testing", f"{float(tm_eval.get('MAE', 0.0)):.4f}")
         with m3:
-            st.metric("MBE Testing", f"{result['test_metrics']['MBE']:.4f}")
+            st.metric("MBE Testing", f"{float(tm_eval.get('MBE', 0.0)):.4f}")
         with m4:
-            st.metric("R² Testing", f"{result['test_metrics']['R2']:.4f}")
+            st.metric("R² Testing", f"{float(tm_eval.get('R2', 0.0)):.4f}")
         st.caption("Keterangan MBE: nilai negatif menunjukkan kecenderungan underestimation (prediksi lebih rendah dari aktual), sedangkan nilai positif menunjukkan overestimation.")
 
         st.markdown('<div class="section-title">📈 Perbandingan Nilai Aktual dan Prediksi (Testing)</div>', unsafe_allow_html=True)
