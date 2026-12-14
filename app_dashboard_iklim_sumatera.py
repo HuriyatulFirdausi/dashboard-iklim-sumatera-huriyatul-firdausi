@@ -22,6 +22,9 @@ from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 if "results" not in st.session_state:
     st.session_state["results"] = {}
 
+if "github_checked" not in st.session_state:
+    st.session_state["github_checked"] = set()
+
 st.set_page_config(
     page_title="Dashboard Iklim Sumatera",
     page_icon="🌦️",
@@ -69,7 +72,7 @@ section[data-testid="stSidebar"] {
     color:#123f72;
     font-size:21px;
     font-weight:750;
-    margin:15px 0 10px;
+    margin:18px 0 10px;
 }
 
 .profile-box {
@@ -113,6 +116,32 @@ section[data-testid="stSidebar"] {
 .metric-unit {
     color:#71849a;
     font-size:12px;
+}
+
+.wave-card {
+    border-radius:12px;
+    padding:18px 22px;
+    margin-top:10px;
+    margin-bottom:16px;
+}
+
+.wave-title {
+    font-size:18px;
+    font-weight:800;
+    margin-bottom:6px;
+}
+
+.wave-subtitle {
+    font-size:14px;
+    font-weight:600;
+    margin-bottom:10px;
+}
+
+.wave-list {
+    font-size:14px;
+    line-height:1.7;
+    margin:0;
+    padding-left:20px;
 }
 
 .footer-box {
@@ -172,6 +201,7 @@ LAGS = (1, 2, 3)
 TRAIN_RATIO = 0.70
 N_SPLITS = 5
 FORECAST_MONTHS = 360  # Januari 2026 - Desember 2055
+MS_TO_KNOT = 1.94384   # Konversi satuan kecepatan angin m/s ke knot
 
 # Parameter Random Forest (sama persis dengan Colab)
 RF_PARAMS = {
@@ -181,6 +211,142 @@ RF_PARAMS = {
     "max_features": 1.0,
     "n_jobs": -1
 }
+
+
+# ============================================================
+# FUNGSI ANALISIS & SARAN GELOMBANG AIR LAUT (STANDAR BMKG)
+# ============================================================
+
+def classify_rainfall_intensity(rr_mm_month):
+    if rr_mm_month < 100:
+        return "Curah Hujan Rendah (< 100 mm/bln)"
+    elif rr_mm_month <= 300:
+        return "Curah Hujan Menengah (100–300 mm/bln)"
+    elif rr_mm_month <= 400:
+        return "Curah Hujan Tinggi (300–400 mm/bln)"
+    else:
+        return "Curah Hujan Sangat Tinggi (> 400 mm/bln)"
+
+
+def evaluate_sea_wave_advisory(rr_monthly, ff_avg_ms, ff_x_ms, station_name=""):
+    """
+    Menentukan kategori tinggi gelombang laut dan saran keselamatan pelayaran
+    berdasarkan kecepatan angin (m/s -> knot) dan curah hujan bulanan (mm)
+    mengacu pada klasifikasi peringatan dini maritim BMKG & Skala Beaufort.
+    """
+    ff_avg_knot = float(ff_avg_ms) * MS_TO_KNOT
+    ff_x_knot = float(ff_x_ms) * MS_TO_KNOT
+    effective_wind_knot = max(ff_x_knot, ff_avg_knot)
+    rain_status = classify_rainfall_intensity(rr_monthly)
+
+    # Penentuan level risiko gelombang kombinasi angin & curah hujan
+    if effective_wind_knot >= 27.0:
+        level = 4
+    elif effective_wind_knot >= 21.0 or (effective_wind_knot >= 16.0 and rr_monthly > 400.0):
+        level = 3
+    elif effective_wind_knot >= 15.0 or (effective_wind_knot >= 11.0 and rr_monthly > 300.0):
+        level = 2
+    else:
+        level = 1
+
+    if level == 4:
+        return {
+            "level": 4,
+            "kategori": "GELOMBANG SANGAT TINGGI – EKSTREM (> 4,00 m)",
+            "tinggi_gelombang": "> 4,00 meter",
+            "status_hujan": rain_status,
+            "ff_avg_knot": ff_avg_knot,
+            "ff_x_knot": ff_x_knot,
+            "bg_color": "#fff0f1",
+            "border_color": "#e53935",
+            "text_color": "#8e1919",
+            "icon": "🚨",
+            "ringkasan": (
+                f"Berbahaya bagi seluruh aktivitas pelayaran di perairan pesisir {station_name}. "
+                f"Angin kencang mencapai {ff_x_knot:.1f} knot ({ff_x_ms:.2f} m/s) memicu gelombang laut sangat tinggi."
+            ),
+            "saran_list": [
+                "<b>Seluruh Armada Kapal (Nelayan, Tongkang, Ferry, Kargo/Pesiar):</b> Tunda keberangkatan dan berlindung di pelabuhan terdekat hingga kondisi mereda.",
+                "<b>Aktivitas Pesisir & Wisata Bahari:</b> Dilarang beraktivitas di bibir pantai karena potensi gelombang pasang tinggi dan arus balik (rip current) kuat.",
+                f"<b>Pengaruh Curah Hujan ({rr_monthly:.1f} mm/bulan):</b> {rain_status} memperburuk jarak pandang di laut dan meningkatkan risiko badai lokal (squall)."
+            ]
+        }
+
+    elif level == 3:
+        return {
+            "level": 3,
+            "kategori": "GELOMBANG TINGGI (2,50 – 4,00 m)",
+            "tinggi_gelombang": "2,50 – 4,00 meter",
+            "status_hujan": rain_status,
+            "ff_avg_knot": ff_avg_knot,
+            "ff_x_knot": ff_x_knot,
+            "bg_color": "#fff5eb",
+            "border_color": "#fb8c00",
+            "text_color": "#8a4200",
+            "icon": "⚠️",
+            "ringkasan": (
+                f"Siaga gelombang tinggi di perairan pesisir {station_name}. "
+                f"Kombinasi angin maksimum {ff_x_knot:.1f} knot ({ff_x_ms:.2f} m/s) dan curah hujan {rr_monthly:.1f} mm/bulan berisiko tinggi bagi transportasi laut."
+            ),
+            "saran_list": [
+                "<b>Perahu Nelayan & Kapal Tongkang:</b> Sangat tidak disarankan melaut (batas aman BMKG: angin < 15 knot & gelombang < 1,25 m).",
+                "<b>Kapal Ferry / Penyeberangan:</b> Harap waspada tinggi karena kecepatan angin mendekati/melampaui 21 knot dengan gelombang di atas 2,5 m.",
+                "<b>Kapal Kargo / Ukuran Besar:</b> Tetap pantau pembaruan cuaca maritim dan kurangi kecepatan saat melintasi perairan terbuka.",
+                f"<b>Pengaruh Curah Hujan ({rr_monthly:.1f} mm/bulan):</b> {rain_status} berpotensi memicu hembusan angin kencang sesaat (squall) dan gelombang pecah di muara pesisir."
+            ]
+        }
+
+    elif level == 2:
+        return {
+            "level": 2,
+            "kategori": "GELOMBANG SEDANG (1,25 – 2,50 m)",
+            "tinggi_gelombang": "1,25 – 2,50 meter",
+            "status_hujan": rain_status,
+            "ff_avg_knot": ff_avg_knot,
+            "ff_x_knot": ff_x_knot,
+            "bg_color": "#fff9e6",
+            "border_color": "#fbc02d",
+            "text_color": "#735600",
+            "icon": "🌊",
+            "ringkasan": (
+                f"Waspada gelombang kategori sedang di perairan pesisir {station_name}. "
+                f"Angin maksimum {ff_x_knot:.1f} knot ({ff_x_ms:.2f} m/s) disertai curah hujan {rr_monthly:.1f} mm/bulan dapat memicu alun (swell) yang cukup terasa."
+            ),
+            "saran_list": [
+                "<b>Perahu Nelayan Tradisional:</b> Harap berhati-hati dan hindari melaut terlalu jauh dari garis pantai (risiko meningkat pada angin ≥ 15 knot / gelombang ≥ 1,25 m).",
+                "<b>Kapal Tongkang:</b> Perhatikan stabilitas muatan karena gelombang 1,5 – 2,5 m mulai berdampak pada oleng kapal.",
+                "<b>Kapal Ferry & Kapal Besar:</b> Relatif aman beroperasi dengan tetap memantau perubahan arah angin lokal.",
+                f"<b>Pengaruh Curah Hujan ({rr_monthly:.1f} mm/bulan):</b> {rain_status} dapat menurunkan jarak pandang saat hujan lebat turun dan memicu peningkatan tinggi gelombang lokal sesaat."
+            ]
+        }
+
+    else:
+        rain_note = (
+            f"{rain_status} tergolong tinggi sehingga nelayan tetap perlu mewaspadai hujan lebat lokal yang dapat disertai angin kencang sesaat (squall)."
+            if rr_monthly > 300.0
+            else f"{rain_status} tergolong kondusif dengan jarak pandang perairan yang baik."
+        )
+        return {
+            "level": 1,
+            "kategori": "GELOMBANG TENANG – RENDAH (0,15 – 1,25 m)",
+            "tinggi_gelombang": "0,15 – 1,25 meter",
+            "status_hujan": rain_status,
+            "ff_avg_knot": ff_avg_knot,
+            "ff_x_knot": ff_x_knot,
+            "bg_color": "#eefaf3",
+            "border_color": "#2e7d32",
+            "text_color": "#1b5e20",
+            "icon": "✅",
+            "ringkasan": (
+                f"Kondisi perairan pesisir {station_name} relatif tenang hingga rendah. "
+                f"Kecepatan angin rata-rata {ff_avg_knot:.1f} knot ({ff_avg_ms:.2f} m/s) dan maksimum {ff_x_knot:.1f} knot ({ff_x_ms:.2f} m/s) aman untuk aktivitas laut."
+            ),
+            "saran_list": [
+                "<b>Perahu Nelayan & Kapal Tongkang:</b> Aman untuk melaut dan melakukan aktivitas penangkapan ikan maupun bongkar muat pesisir.",
+                "<b>Kapal Ferry & Kapal Besar:</b> Kondisi pelayaran normal dan kondusif.",
+                f"<b>Pengaruh Curah Hujan ({rr_monthly:.1f} mm/bulan):</b> {rain_note}"
+            ]
+        }
 
 
 # ============================================================
@@ -272,6 +438,14 @@ def github_get_result(station):
         decoded = base64.b64decode(content).decode("utf-8")
         saved = json.loads(decoded)
 
+        evaluation_df = _records_to_df(saved["evaluation"], date_cols=("MONTH",))
+        saved_metrics = saved["test_metrics"]
+
+        if "MBE" in saved_metrics and saved_metrics["MBE"] is not None:
+            mbe_value = float(saved_metrics["MBE"])
+        else:
+            mbe_value = float(np.mean(evaluation_df["Prediksi"] - evaluation_df["Aktual"]))
+
         result = {
             "station": saved["station"],
             "target": saved.get("target", TARGET_VAR),
@@ -279,11 +453,12 @@ def github_get_result(station):
             "tss_folds": _records_to_df(saved["tss_folds"], date_cols=()),
             "tss_summary": _records_to_df(saved["tss_summary"], date_cols=()),
             "test_metrics": {
-                "RMSE": float(saved["test_metrics"]["RMSE"]),
-                "MAE": float(saved["test_metrics"]["MAE"]),
-                "R2": float(saved["test_metrics"]["R2"])
+                "RMSE": float(saved_metrics["RMSE"]),
+                "MAE": float(saved_metrics["MAE"]),
+                "MBE": mbe_value,
+                "R2": float(saved_metrics["R2"])
             },
-            "evaluation": _records_to_df(saved["evaluation"], date_cols=("MONTH",)),
+            "evaluation": evaluation_df,
             "feature_importance": _records_to_df(saved["feature_importance"], date_cols=()),
             "forecast": _records_to_df(saved["forecast"], date_cols=("MONTH",)),
             "annual": _records_to_df(saved["annual"], date_cols=()),
@@ -315,6 +490,7 @@ def github_save_result(result):
         "test_metrics": {
             "RMSE": float(result["test_metrics"]["RMSE"]),
             "MAE": float(result["test_metrics"]["MAE"]),
+            "MBE": float(result["test_metrics"]["MBE"]),
             "R2": float(result["test_metrics"]["R2"])
         },
         "evaluation": _df_to_records(result["evaluation"]),
@@ -620,9 +796,12 @@ def recursive_predict(history_df, future_dates, model_aux, model_main):
 
 
 def compute_metrics(actual, pred):
+    actual = np.asarray(actual, dtype=float)
+    pred = np.asarray(pred, dtype=float)
     return {
         "RMSE": float(np.sqrt(mean_squared_error(actual, pred))),
         "MAE": float(mean_absolute_error(actual, pred)),
+        "MBE": float(np.mean(pred - actual)),
         "R2": float(r2_score(actual, pred))
     }
 
@@ -661,6 +840,7 @@ def run_full_research_pipeline(station, raw_df, daily_full, monthly_full):
             "Periode Validasi": f"{val_fold['MONTH'].min().strftime('%Y-%m')} s.d. {val_fold['MONTH'].max().strftime('%Y-%m')}",
             "RMSE": m_fold["RMSE"],
             "MAE": m_fold["MAE"],
+            "MBE": m_fold["MBE"],
             "R2": m_fold["R2"]
         })
 
@@ -672,7 +852,7 @@ def run_full_research_pipeline(station, raw_df, daily_full, monthly_full):
             "Rata-rata (Mean)": float(tss_folds[metric].mean()),
             "Simpangan Baku (Std)": float(tss_folds[metric].std(ddof=1))
         }
-        for metric in ["RMSE", "MAE", "R2"]
+        for metric in ["RMSE", "MAE", "MBE", "R2"]
     ])
 
     m_aux_tr, m_main_tr = fit_two_stage_models(train_df, features_aux, features_main)
@@ -807,6 +987,19 @@ def summarize_forecasts(forecast):
 
 def result_key(station):
     return f"{station}__RR"
+
+
+def get_station_result_cached(station_name):
+    k = result_key(station_name)
+    res = st.session_state.get("results", {}).get(k)
+    if res is not None:
+        return res
+    if k not in st.session_state["github_checked"]:
+        st.session_state["github_checked"].add(k)
+        res, _ = github_get_result(station_name)
+        if res is not None:
+            st.session_state.setdefault("results", {})[k] = res
+    return st.session_state.get("results", {}).get(k)
 
 
 # ============================================================
@@ -1037,11 +1230,78 @@ if page == "🏠 Dashboard":
         })
         st.dataframe(stats, use_container_width=True, hide_index=True)
 
+    # --------------------------------------------------------
+    # ANALISIS & SARAN GELOMBANG AIR LAUT (CURAH HUJAN & ANGIN)
+    # --------------------------------------------------------
+    st.markdown('<div class="section-title">🌊 Analisis & Saran Gelombang Air Laut (Berbasis Curah Hujan & Angin)</div>', unsafe_allow_html=True)
+
+    wave_mode = st.radio(
+        "Sumber Parameter Gelombang:",
+        [
+            "📊 Data Stasiun Terpilih (Bulan Terakhir Rentang)",
+            "📈 Data Stasiun Terpilih (Rata-rata Rentang Terpilih)",
+            "🎛️ Simulasi Manual Curah Hujan & Kecepatan Angin"
+        ],
+        horizontal=True
+    )
+
+    if wave_mode == "📊 Data Stasiun Terpilih (Bulan Terakhir Rentang)":
+        latest_row = monthly.dropna(subset=["RR", "FF_AVG", "FF_X"]).iloc[-1]
+        latest_month_str = latest_row["MONTH"].strftime("%Y-%m")
+        rr_input = float(latest_row["RR"])
+        ff_avg_input = float(latest_row["FF_AVG"])
+        ff_x_input = float(latest_row["FF_X"])
+        st.caption(f"Menampilkan analisis gelombang berdasarkan observasi bulan terakhir pada rentang terpilih (**{latest_month_str}**) di **{station}**.")
+
+    elif wave_mode == "📈 Data Stasiun Terpilih (Rata-rata Rentang Terpilih)":
+        rr_input = float(monthly["RR"].dropna().mean())
+        ff_avg_input = float(monthly["FF_AVG"].dropna().mean())
+        ff_x_input = float(monthly["FF_X"].dropna().mean())
+        st.caption(f"Menampilkan analisis gelombang berdasarkan rata-rata periode **{start_year}–{end_year}** di **{station}**.")
+
+    else:
+        sim_c1, sim_c2, sim_c3 = st.columns(3)
+        with sim_c1:
+            rr_input = st.number_input("Curah Hujan Bulanan RR (mm/bln)", min_value=0.0, max_value=1500.0, value=250.0, step=10.0)
+        with sim_c2:
+            ff_avg_input = st.number_input("Kecepatan Angin Rata-rata FF_AVG (m/s)", min_value=0.0, max_value=30.0, value=3.5, step=0.5)
+        with sim_c3:
+            ff_x_input = st.number_input("Kecepatan Angin Maksimum FF_X (m/s)", min_value=0.0, max_value=40.0, value=8.0, step=0.5)
+
+    advisory = evaluate_sea_wave_advisory(rr_input, ff_avg_input, ff_x_input, station_name=station)
+
+    w1, w2, w3, w4 = st.columns(4)
+    with w1:
+        st.metric("Curah Hujan (RR)", f"{rr_input:.1f} mm/bln", advisory["status_hujan"].split("(")[0].strip())
+    with w2:
+        st.metric("Angin Rata-rata (FF_AVG)", f"{ff_avg_input:.2f} m/s", f"{advisory['ff_avg_knot']:.1f} knot")
+    with w3:
+        st.metric("Angin Maksimum (FF_X)", f"{ff_x_input:.2f} m/s", f"{advisory['ff_x_knot']:.1f} knot")
+    with w4:
+        st.metric("Prakiraan Tinggi Gelombang", advisory["tinggi_gelombang"], advisory["kategori"].split("(")[0].strip())
+
+    saran_items_html = "".join([f"<li>{item}</li>" for item in advisory["saran_list"]])
+    st.markdown(
+        f"""
+        <div class="wave-card" style="background:{advisory['bg_color']}; border:1.5px solid {advisory['border_color']}; color:{advisory['text_color']};">
+            <div class="wave-title">{advisory['icon']} {advisory['kategori']}</div>
+            <div class="wave-subtitle">{advisory['ringkasan']}</div>
+            <ul class="wave-list">
+                {saran_items_html}
+            </ul>
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
+    # --------------------------------------------------------
+    # AUDIT DATA & HASIL EVALUASI MODEL (TERMASUK MBE) DI DASHBOARD
+    # --------------------------------------------------------
     st.markdown('<div class="section-title">🧾 Audit Data Tiga Stasiun (1985–2025)</div>', unsafe_allow_html=True)
     audit_df = audit_all_stations()
     st.dataframe(audit_df, use_container_width=True, hide_index=True)
 
-    st.markdown('<div class="section-title">🤖 Model Random Forest Dua Tahap (Target: RR)</div>', unsafe_allow_html=True)
+    st.markdown('<div class="section-title">🤖 Model Random Forest Dua Tahap & Hasil MBE (Target: RR)</div>', unsafe_allow_html=True)
     st.info(
         """
         **Target Prediksi (Y):** Curah Hujan Bulanan (`RR`) menggunakan data historis **1985–2025** (492 bulan; 489 observasi setelah lag 1–3).
@@ -1052,28 +1312,63 @@ if page == "🏠 Dashboard":
         """
     )
 
-    key = result_key(station)
-    saved = st.session_state.get("results", {}).get(key)
-    if saved is None:
-        saved, _ = github_get_result(station)
-        if saved is not None:
-            st.session_state.setdefault("results", {})[key] = saved
+    # Muat hasil semua stasiun dari session/GitHub agar perbandingan MBE tampil di Dashboard
+    all_station_metrics_rows = []
+    for st_name in DATASETS.keys():
+        res_st = get_station_result_cached(st_name)
+        if res_st is not None:
+            tm = res_st["test_metrics"]
+            mbe_val = tm["MBE"]
+            bias_label = (
+                "Underestimation (Prediksi < Aktual)" if mbe_val < -0.01
+                else ("Overestimation (Prediksi > Aktual)" if mbe_val > 0.01 else "Tidak Bias")
+            )
+            all_station_metrics_rows.append({
+                "Stasiun": st_name,
+                "RMSE (mm/bln)": round(tm["RMSE"], 4),
+                "MAE (mm/bln)": round(tm["MAE"], 4),
+                "MBE (mm/bln)": round(mbe_val, 4),
+                "R²": round(tm["R2"], 4),
+                "Interpretasi Arah Bias (MBE)": bias_label
+            })
+        else:
+            all_station_metrics_rows.append({
+                "Stasiun": st_name,
+                "RMSE (mm/bln)": None,
+                "MAE (mm/bln)": None,
+                "MBE (mm/bln)": None,
+                "R²": None,
+                "Interpretasi Arah Bias (MBE)": "Belum dijalankan"
+            })
+
+    saved = get_station_result_cached(station)
 
     if saved is not None:
-        st.success(f"Hasil analisis **{station} (Target: RR)** sudah tersimpan di GitHub dan tetap tersedia setelah refresh.")
-        m1, m2, m3 = st.columns(3)
+        st.success(f"Hasil evaluasi **{station} (Target: RR)** pada fase Testing 30% (147 bulan):")
+        m1, m2, m3, m4 = st.columns(4)
         with m1:
-            st.metric("RMSE (Testing 30%)", f"{saved['test_metrics']['RMSE']:.4f}")
+            st.metric("RMSE (Testing 30%)", f"{saved['test_metrics']['RMSE']:.4f} mm/bln")
         with m2:
-            st.metric("MAE (Testing 30%)", f"{saved['test_metrics']['MAE']:.4f}")
+            st.metric("MAE (Testing 30%)", f"{saved['test_metrics']['MAE']:.4f} mm/bln")
         with m3:
+            mbe_curr = saved["test_metrics"]["MBE"]
+            mbe_dir = "Underestimation" if mbe_curr < 0 else "Overestimation"
+            st.metric("MBE (Mean Bias Error)", f"{mbe_curr:.4f} mm/bln", mbe_dir)
+        with m4:
             st.metric("R² (Testing 30%)", f"{saved['test_metrics']['R2']:.4f}")
+
+    st.markdown("**📊 Tabel Ringkasan Metrik Evaluasi & Mean Bias Error (MBE) Tiga Stasiun (Testing 30%):**")
+    st.dataframe(
+        pd.DataFrame(all_station_metrics_rows),
+        use_container_width=True,
+        hide_index=True
+    )
 
     if st.button("▶ Jalankan / Perbarui Analisis Random Forest (RR)", type="primary"):
         with st.spinner("Menjalankan validasi TimeSeriesSplit 5-fold, testing 70:30, dan forecast 2026–2055..."):
             result_data = run_full_research_pipeline(station, raw, daily_full, monthly_full)
 
-        st.session_state.setdefault("results", {})[key] = result_data
+        st.session_state.setdefault("results", {})[result_key(station)] = result_data
 
         with st.spinner("Menyimpan hasil ke GitHub..."):
             saved_ok, save_error = github_save_result(result_data)
@@ -1095,7 +1390,7 @@ elif page == "📊 Validasi & Evaluasi":
     st.markdown('<div class="section-title">📊 Validasi & Evaluasi Model (Target: RR)</div>', unsafe_allow_html=True)
 
     key = result_key(station)
-    result = st.session_state.get("results", {}).get(key)
+    result = get_station_result_cached(station)
     load_error = None
 
     if result is None:
@@ -1115,8 +1410,13 @@ elif page == "📊 Validasi & Evaluasi":
         st.success(f"Hasil tersimpan dimuat: **{station} — RR (Curah Hujan Bulanan)**")
 
         st.markdown('<div class="section-title">🔁 Hasil Validasi TimeSeriesSplit (5-Fold)</div>', unsafe_allow_html=True)
+        fold_formats = {
+            col: "{:.4f}"
+            for col in ["RMSE", "MAE", "MBE", "R2"]
+            if col in result["tss_folds"].columns
+        }
         st.dataframe(
-            result["tss_folds"].style.format({"RMSE": "{:.4f}", "MAE": "{:.4f}", "R2": "{:.4f}"}),
+            result["tss_folds"].style.format(fold_formats),
             use_container_width=True,
             hide_index=True
         )
@@ -1132,13 +1432,16 @@ elif page == "📊 Validasi & Evaluasi":
         )
 
         st.markdown('<div class="section-title">🧪 Metrik Data Testing (30% Terakhir — 147 Bulan)</div>', unsafe_allow_html=True)
-        m1, m2, m3 = st.columns(3)
+        m1, m2, m3, m4 = st.columns(4)
         with m1:
             st.metric("RMSE Testing", f"{result['test_metrics']['RMSE']:.4f}")
         with m2:
             st.metric("MAE Testing", f"{result['test_metrics']['MAE']:.4f}")
         with m3:
+            st.metric("MBE Testing", f"{result['test_metrics']['MBE']:.4f}")
+        with m4:
             st.metric("R² Testing", f"{result['test_metrics']['R2']:.4f}")
+        st.caption("Keterangan MBE: nilai negatif menunjukkan kecenderungan underestimation (prediksi lebih rendah dari aktual), sedangkan nilai positif menunjukkan overestimation.")
 
         st.markdown('<div class="section-title">📈 Perbandingan Nilai Aktual dan Prediksi (Testing)</div>', unsafe_allow_html=True)
         evaluation = result["evaluation"]
@@ -1324,7 +1627,7 @@ else:
             "Pipeline(MinMaxScaler + RandomForestRegressor)",
             "70% Training (342) : 30% Testing (147) secara kronologis",
             "TimeSeriesSplit (5 fold, 57 bulan/fold) dengan prediksi rekursif",
-            "RMSE, MAE, R² & Feature Importance",
+            "RMSE, MAE, MBE, R² & Feature Importance",
             "Recursive forecasting Januari 2026–Desember 2055 (360 bulan)"
         ]
     })
@@ -1343,6 +1646,8 @@ st.markdown(
     📅 Data Historis 1985–2025
     &nbsp; | &nbsp;
     🤖 Random Forest Dua Tahap (RR)
+    &nbsp; | &nbsp;
+    🌊 Analisis Gelombang Pesisir BMKG
     &nbsp; | &nbsp;
     🔮 Forecast 2026–2055
     </div>
